@@ -52,9 +52,18 @@ class Bot:
             for p in pairs:
                 if p.get('pairAddress') in ids: best['open:'+p['pairAddress']]=parse(p)
         return list({x['id']:x for x in best.values()}.values())
+    def basic_screen(self,q):
+        if q['price']<=0: return 'Invalid price'
+        if q['liq']<20000: return f"Liquidity ${q['liq']:,.0f} below $20,000"
+        if not q['created']: return 'Pair age unavailable'
+        age=time.time()-q['created']
+        if age<3600: return f'Pair age {max(0,age)/60:.0f} min below 60 min'
+        if q['vol']<2000: return f"5m volume ${q['vol']:,.0f} below $2,000"
+        if q['buys']<15: return f"5m buys {q['buys']:.0f} below 15"
+        if q['buys']<=q['sells']*1.3: return 'Buy/sell ratio not above 1.3'
+        if not 2<=q['change']<=15: return f"5m move {q['change']:.1f}% outside 2–15%"
+        return None
     def screen(self,q):
-        if q['price']<=0 or q['liq']<20000 or not q['created'] or time.time()-q['created']<3600: return 'Price, liquidity or age filter'
-        if q['vol']<2000 or q['buys']<15 or q['buys']<=q['sells']*1.3 or not 2<=q['change']<=15: return 'Momentum/activity filter'
         if self.demo: return None
         mint=q['mint']; cached=self.riskcache.get(mint)
         if cached and time.time()-cached[0]<300: return cached[1]
@@ -76,7 +85,7 @@ class Bot:
     def cycle(self):
         quotes=self.fetch(); by={q['id']:q for q in quotes}; now=time.time()
         with self.lock:
-            self.market=quotes; self.last=time.strftime('%H:%M:%S'); self.status='Demo feed' if self.demo else 'Market feed connected'; self.tick+=1
+            self.market=quotes; self.marks={}; self.last=time.strftime('%H:%M:%S'); self.status='Demo feed' if self.demo else 'Market feed connected'; self.tick+=1
             for id,p in list(self.open.items()):
                 q=by.get(id)
                 if not q or q['price']<=0:
@@ -92,10 +101,23 @@ class Bot:
             self.curve=(self.curve+[eq])[-500:]
         # Network risk checks run outside the dashboard lock.
         checked=0
-        for q in sorted(quotes,key=lambda x:x['vol'],reverse=True):
+        ranked=sorted(quotes,key=lambda x:x['vol'],reverse=True)
+        if ranked:
+            offset=((self.tick-1)*6)%len(ranked)
+            ranked=ranked[offset:]+ranked[:offset]
+        for q in ranked:
             with self.lock:
-                if self.paused or self.halted or len(self.open)>=3 or checked>=6: break
-                if q['id'] in self.open or q['mint'] in self.seen: continue
+                if q['id'] in self.open:
+                    self.marks[q['id']]='Open position'; continue
+                if q['mint'] in self.seen:
+                    self.marks[q['id']]='Already traded this session'; continue
+                reason=self.basic_screen(q)
+                if reason:
+                    self.marks[q['id']]=reason; self.log('FILTER',q['symbol'],reason); continue
+                if self.paused or self.halted or len(self.open)>=3:
+                    self.marks[q['id']]='Entries paused, halted or position limit'; continue
+                if checked>=6:
+                    self.marks[q['id']]='Basic checks passed; on-chain check deferred'; continue
             checked+=1; reason=self.screen(q)
             with self.lock:
                 self.marks[q['id']]=reason or 'Basic checks passed'
@@ -103,7 +125,8 @@ class Bot:
                     self.log('FILTER',q['symbol'],reason); continue
                 if self.paused or self.halted or len(self.open)>=3: continue
                 size=min(self.cash,self.equity()*.10, q['liq']*.0001)
-                if size<1: continue
+                if size<1:
+                    self.marks[q['id']]='Allocation below $1'; continue
                 self.cash-=size; self.seen.add(q['mint']); self.open[q['id']]=dict(symbol=q['symbol'],qty=size*(1-FEE)/q['price'],cost=size,entry=q['price'],last=q['price'],last_time=time.time(),time=time.time()); self.log('ENTER',q['symbol'],f'Basic checks passed; simulated allocation ${size:.2f}')
     def run(self):
         while True:
